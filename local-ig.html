@@ -134,6 +134,56 @@ html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--text);
 
 
 
+
+/* ── Update ──────────────────────────────────────────────── */
+
+#btnUpdate{position:relative;padding:5px 10px}
+
+#updateBadge{position:absolute;top:2px;right:2px;width:8px;height:8px;border-radius:50%;background:#ff3b30;display:none}
+
+#updateBadge.on{display:block}
+
+.wVersion{font-size:12px;color:var(--muted);display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:center;max-width:92vw}
+
+.wVersion button{background:none;border:1px solid var(--border);color:var(--text);padding:4px 12px;border-radius:999px;font-size:12px;cursor:pointer}
+
+#updateModal{position:fixed;inset:0;z-index:360;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+
+#updateModal.on{display:flex}
+
+#updateBox{background:var(--s1);border:1px solid var(--border);border-radius:14px;width:min(92vw,480px);max-height:88vh;overflow-y:auto;padding:20px;box-sizing:border-box}
+
+#updateBox h2{font-size:16px;margin:0 0 12px}
+
+.updateRow{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:4px 0;color:var(--muted)}
+
+.updateRow b{color:var(--text);font-weight:600}
+
+#updateNotes{white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.6;background:var(--s2);border-radius:10px;padding:10px 12px;margin:10px 0;display:none;max-height:180px;overflow-y:auto}
+
+#updateMsg{font-size:13px;line-height:1.6;margin:10px 0;display:none;word-break:break-word}
+
+#updateMsg.err{color:#ff6b60}
+
+#updateProgressWrap{display:none;margin:10px 0}
+
+#updateProgressBar{height:8px;border-radius:999px;background:var(--s2);overflow:hidden}
+
+#updateProgressFill{height:100%;width:0;background:var(--accent);transition:width .2s}
+
+#updateProgressText{font-size:12px;color:var(--muted);margin-top:6px}
+
+.updateBtns{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+
+.updateBtns button{flex:1 1 120px;padding:10px;border-radius:10px;font-size:14px;cursor:pointer;border:1px solid var(--border);background:var(--s2);color:var(--text)}
+
+.updateBtns button.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+
+.updateBtns button:disabled{opacity:.45;cursor:default}
+
+.updateAutoRow{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);margin-top:14px}
+
+
 /* ── Views ───────────────────────────────────────────────── */
 
 .view{position:fixed;top:48px;left:0;right:0;bottom:0;overflow-y:auto;display:none;background:var(--bg)}
@@ -2578,6 +2628,8 @@ body.batch-mode .albumCard.selected .selCheck::after{content:'✓';color:#fff}
 
     <button class="hbtn" id="btnAddPosts" style="display:none" title="導入更多帖子">＋</button>
 
+    <button class="hbtn" id="btnUpdate" title="检查更新">🔄<span id="updateBadge"></span></button>
+
     <select id="langSel" title="Language"></select>
 
     <button class="hbtn pri" id="btnOpen">选择文件夹</button>
@@ -2613,6 +2665,8 @@ body.batch-mode .albumCard.selected .selCheck::after{content:'✓';color:#fff}
     <button class="wBtnGhost" id="btnShowXHS">📕 从小红书导入</button>
 
   </div>
+
+  <div class="wVersion"><span id="welcomeVersion">版本 —</span><button id="btnWelcomeUpdate">检查更新</button></div>
 
 
 
@@ -3088,6 +3142,50 @@ body.batch-mode .albumCard.selected .selCheck::after{content:'✓';color:#fff}
 
 </div>
 
+
+
+
+<!-- Update Modal -->
+
+<div id="updateModal">
+
+  <div id="updateBox">
+
+    <h2>🔄 软件更新</h2>
+
+    <div class="updateRow"><span>当前版本</span><b id="updateCurVer">—</b></div>
+
+    <div class="updateRow"><span>最新版本</span><b id="updateLatestVer">—</b></div>
+
+    <div id="updateNotes"></div>
+
+    <div id="updateMsg"></div>
+
+    <div id="updateProgressWrap">
+
+      <div id="updateProgressBar"><div id="updateProgressFill"></div></div>
+
+      <div id="updateProgressText"></div>
+
+    </div>
+
+    <div class="updateBtns">
+
+      <button id="btnCheckUpdate">检查更新</button>
+
+      <button class="pri" id="btnApplyUpdate" style="display:none">立即更新</button>
+
+      <button id="btnRollbackUpdate" style="display:none">回滚上一版</button>
+
+      <button id="btnCloseUpdate">关闭</button>
+
+    </div>
+
+    <label class="updateAutoRow"><input type="checkbox" id="updateAutoCheck" checked> 启动时自动检查更新（失败静默，不打扰）</label>
+
+  </div>
+
+</div>
 
 
 <!-- Add Posts Modal -->
@@ -16858,6 +16956,95 @@ $('batchDelete').addEventListener('click',()=>{
   showDeleteConfirm([...S.batchSelected]);
 
 });
+
+
+// ── 自动更新界面 ──────────────────────────────────────────
+let _updatePollTimer=null;
+async function updateApi(path,body){
+  const res=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+  let data=null; try{ data=await res.json(); }catch(e){}
+  if(!data) throw new Error('服务器无响应（HTTP '+res.status+'）');
+  return data;
+}
+function renderUpdate(u){
+  if(!u) return;
+  const cur=u.current_version||'—';
+  $('updateCurVer').textContent='v'+cur;
+  $('welcomeVersion').textContent='版本 v'+cur;
+  $('updateLatestVer').textContent=u.latest_version?('v'+u.latest_version):'—';
+  $('updateAutoCheck').checked=!!u.auto_check;
+  $('updateBadge').classList.toggle('on',!!u.update_available);
+  const notes=$('updateNotes');
+  if(u.update_available&&u.notes){ notes.textContent=u.notes; notes.style.display='block'; }
+  else notes.style.display='none';
+  const msg=$('updateMsg'); let text='',err=false;
+  if(u.status==='checking') text='正在检查更新…';
+  else if(u.status==='available') text=u.needs_exe_update?'发现新版本，但需要更新程序本体（EXE），请下载新版安装包覆盖安装。':'发现新版本 v'+u.latest_version+'，可以立即更新（只更新网页与脚本，不用重装）。';
+  else if(u.status==='deferred') text='有下载/转换任务在运行，任务结束后自动应用更新。';
+  else if(u.status==='up_to_date') text='已是最新版本。';
+  else if(u.status==='applied') text='✓ 已更新到 v'+(u.latest_version||cur)+'，刷新页面即可使用新版。';
+  else if(u.status==='rolled_back') text='✓ 已回滚到上一版（v'+cur+'），刷新页面生效。';
+  else if(u.status==='error'&&u.last_check_manual){ text='更新失败：'+(u.error||'未知错误'); err=true; }
+  msg.textContent=text; msg.className=err?'err':''; msg.style.display=text?'block':'none';
+  const pw=$('updateProgressWrap');
+  if(u.status==='applying'){
+    pw.style.display='block';
+    const p=u.progress||{}; const total=p.total||0, done=p.done||0;
+    $('updateProgressFill').style.width=(total?Math.round(done/total*100):10)+'%';
+    $('updateProgressText').textContent=(p.phase==='applying'?'正在应用':'正在下载并校验')+' '+done+'/'+total+(p.file?(' · '+p.file):'');
+  } else pw.style.display='none';
+  $('btnCheckUpdate').disabled=(u.status==='checking'||u.status==='applying');
+  $('btnApplyUpdate').disabled=!(u.status==='available'&&u.can_hot_update);
+  $('btnApplyUpdate').style.display=(u.status==='available'||u.status==='deferred')?'':'none';
+  $('btnRollbackUpdate').style.display=u.backup_dir?'':'none';
+  if(u.status==='applying'&&!_updatePollTimer){
+    _updatePollTimer=setInterval(async()=>{
+      try{ const d=await updateApi('/__update_status__'); renderUpdate(d.update);
+        if(d.update.status!=='applying'){ clearInterval(_updatePollTimer); _updatePollTimer=null;
+          if(d.update.status==='applied') toast('✓ 更新完成，刷新页面使用新版',3500); }
+      }catch(e){ clearInterval(_updatePollTimer); _updatePollTimer=null; }
+    },600);
+  }
+}
+async function refreshUpdateStatus(){
+  try{ const d=await updateApi('/__update_status__'); renderUpdate(d.update); return d.update; }
+  catch(e){ return null; }
+}
+async function openUpdateModal(){
+  $('updateModal').classList.add('on');
+  await refreshUpdateStatus();
+}
+$('btnUpdate').addEventListener('click',openUpdateModal);
+$('btnWelcomeUpdate').addEventListener('click',openUpdateModal);
+$('btnCloseUpdate').addEventListener('click',()=>$('updateModal').classList.remove('on'));
+$('updateModal').addEventListener('click',e=>{ if(e.target===$('updateModal')) $('updateModal').classList.remove('on'); });
+$('btnCheckUpdate').addEventListener('click',async()=>{
+  renderUpdate({status:'checking',current_version:$('updateCurVer').textContent.replace(/^v/,'')});
+  try{ const d=await updateApi('/__check_update__'); renderUpdate(d.update);
+    if(!d.ok) toast('检查更新失败：'+(d.error||''),3500);
+  }catch(e){ toast('检查更新失败：'+e.message,3500); refreshUpdateStatus(); }
+});
+$('btnApplyUpdate').addEventListener('click',async()=>{
+  try{ const d=await updateApi('/__apply_update__'); renderUpdate(d.update);
+    if(d.deferred) toast('任务运行中，结束后自动更新',3000);
+    else if(!d.ok) toast(d.error||'更新失败',4000);
+  }catch(e){ toast('更新失败：'+e.message,3500); }
+});
+$('btnRollbackUpdate').addEventListener('click',async()=>{
+  if(!confirm('回滚到上一版？当前版本的网页与脚本将被替换回备份。')) return;
+  try{ const d=await updateApi('/__rollback_update__'); renderUpdate(d.update);
+    toast(d.ok?'✓ 已回滚，刷新页面生效':(d.error||'回滚失败'),3500);
+  }catch(e){ toast('回滚失败：'+e.message,3500); }
+});
+$('updateAutoCheck').addEventListener('change',async e=>{
+  try{ const d=await updateApi('/__set_auto_update__',{enabled:e.target.checked}); renderUpdate(d.update);
+    toast(e.target.checked?'已开启启动自动检查更新':'已关闭自动检查（仍可手动检查）',2500);
+  }catch(err){ toast('保存设置失败：'+err.message,3000); refreshUpdateStatus(); }
+});
+refreshUpdateStatus().then(u=>{
+  if(u&&u.update_available) toast('发现新版本 v'+u.latest_version+'，点顶栏 🔄 查看',4000);
+});
+
 
 </script>
 

@@ -1,0 +1,25 @@
+# 本地相册（Local IG）Python 依赖
+#
+# 说明：
+# - 只用宽松的版本下限（>=），不锁死精确版本：这些包的接口在本项目里
+#   用得都很基础，锁死反而容易在新 Python 上装不上；下限取的是
+#   近几年一直可用的保守值，而非逐一实测过的最低版本。
+# - 通过源码运行（python scripts/serve_local_album.py）时，启动器本身
+#   会检测并自动 pip 安装缺失的运行时依赖；本文件主要供手动预装、
+#   排查环境问题时使用：pip install -r requirements.txt
+# - 小红书下载（xhs_download.py）走 playwright + requests，
+#   并不依赖 PyPI 上的 xhs 包，所以这里不列 xhs。
+# - ffmpeg 不是 Python 包，不随程序分发：需要视频封面等功能时，
+#   请自行安装 ffmpeg 并确保它在系统 PATH 中（或把 ffmpeg.exe
+#   放在程序同级目录）。
+
+# --- 运行时依赖 ---
+requests>=2.28          # ig_download.py / xhs_download.py 的 HTTP 请求
+instaloader>=4.9        # ig_download.py 的 Instagram 下载
+browser-cookie3>=0.19   # ig_download.py 读取浏览器登录 Cookie
+deep-translator>=1.11   # APP - deep-translator.py 的翻译
+playwright>=1.40        # xhs_download.py 的浏览器自动化
+                        # 首次使用还需执行：playwright install chromium
+
+# --- 仅打包需要（打 EXE 时装，日常运行不用）---
+pyinstaller>=6.0        # 按 LocalAlbum.spec 构建单文件 EXE

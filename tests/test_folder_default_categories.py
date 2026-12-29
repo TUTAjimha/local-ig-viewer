@@ -19,7 +19,7 @@ class FolderDefaultCategoriesTest(unittest.TestCase):
 
     def test_effective_hierarchy_and_tag_manager_include_builtin_folder_categories(self):
         required_patterns = [
-            r'const\s+base=\[\.\.\.TAG_HIERARCHY,\s*\.\.\.buildFolderDefaultCategoryGroups\(\)\]',
+            r'const\s+base=\[\.\.\.TAG_HIERARCHY,\s*\.\.\.RECOMMENDED_CUSTOM_TAGS,\s*\.\.\.buildFolderDefaultCategoryGroups\(\)\]',
             r'const\s+builtinGroups=\[\.\.\.TAG_HIERARCHY,\s*\.\.\.buildFolderDefaultCategoryGroups\(\)\]',
             r'_systemDefault:\s*true',
         ]

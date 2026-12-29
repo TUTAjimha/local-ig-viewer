@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -10,6 +14,7 @@ import zlib
 import time
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 import multiprocessing
@@ -19,9 +24,20 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+# 让 `python scripts/serve_local_album.py` 也能 import 仓库根目录的 _common 等模块
+# （sys.path[0] 是 scripts/，不含仓库根目录，此前会 ModuleNotFoundError 崩溃）。
+for _p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 DEFAULT_PORT = int(os.environ.get('LOCAL_IG_PORT', '8765'))
 DEFAULT_PORT_ATTEMPTS = int(os.environ.get('LOCAL_IG_PORT_ATTEMPTS', '100'))
+# 远程模式：显式开关才启用。默认本机模式绑 127.0.0.1、无鉴权、行为不变。
+REMOTE_MODE = os.environ.get('LOCAL_IG_REMOTE', '').strip() == '1' or '--remote' in sys.argv
 HOST = os.environ.get('LOCAL_IG_HOST', '127.0.0.1')
+REMOTE_TOKEN = ''  # 远程模式启动时填充
+_AUTH_FAILURES: dict[str, list[float]] = {}
+TAILSCALE_NET = ipaddress.ip_network('100.64.0.0/10')
 LOCAL_IG_BOOTSTRAP_DIR = os.environ.get('LOCAL_IG_BOOTSTRAP_DIR', '本地IG')
 LOCAL_IG_ROLE_DIRS = ['角色1', '角色2']
 LOCAL_IG_OPENER_EXE_NAME = os.environ.get('LOCAL_IG_OPENER_EXE_NAME', '打开本地IG.exe')
@@ -39,6 +55,17 @@ STANDARD_SECOND_LEVEL_FOLDERS = [
 
 def has_required_assets(base: Path) -> bool:
     return (base / 'local-ig.html').exists()
+
+
+def read_version() -> str:
+    for base in (resolve_launch_dir(), ROOT):
+        try:
+            v = (base / 'VERSION').read_text(encoding='utf-8').strip()
+            if v:
+                return v
+        except OSError:
+            continue
+    return '0.0.0'
 
 
 def resolve_launch_dir() -> Path:
@@ -138,9 +165,535 @@ INSTANCE_LOCK_SOCKET: socket.socket | None = None
 IG_TASKS: dict[int, dict[str, Any]] = {}
 
 
+# ---------------- 自动更新（热更新层接入） ----------------
+# 默认本机行为不变：启动后台检查（可关），失败静默；只有界面手动
+# 检查/应用时才把结果与失败原因展示给用户。远程模式下更新接口与
+# 其他 POST 接口一样走令牌鉴权（do_POST 统一校验）。
+
+try:
+    import updater as _updater
+except Exception:  # pragma: no cover - updater 缺失时更新功能整体禁用
+    _updater = None
+
+UPDATE_MANIFEST_URL = os.environ.get(
+    'LOCAL_IG_UPDATE_MANIFEST_URL',
+    'https://github.com/TUTAjimha/local-ig-viewer/releases/latest/download/update-manifest.json',
+).strip()
+# 测试注入点：UPDATE_FETCHER(url) -> manifest dict；UPDATE_DOWNLOADER(url, dest)。
+UPDATE_FETCHER = None
+UPDATE_DOWNLOADER = None
+
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_STATE: dict[str, Any] = {
+    'status': 'idle',  # idle|checking|available|up_to_date|applying|applied|deferred|rolled_back|error
+    'current_version': None,
+    'latest_version': None,
+    'notes': None,
+    'released_at': None,
+    'needs_exe_update': False,
+    'can_hot_update': False,
+    'exe': None,
+    'progress': None,  # {phase, done, total, file}
+    'error': None,
+    'last_checked_at': None,
+    'last_check_manual': False,
+    'pending_apply': False,
+    'backup_dir': None,
+}
+_UPDATE_MANIFEST: dict[str, Any] | None = None
+_UPDATE_THREAD: threading.Thread | None = None
+
+
+def update_config_path() -> Path:
+    env = os.environ.get('LOCAL_IG_UPDATE_CONFIG', '').strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / '.local-ig' / 'update_config.json'
+
+
+def update_pending_path() -> Path:
+    return update_config_path().parent / 'update_pending.json'
+
+
+def load_update_config() -> dict[str, Any]:
+    config: dict[str, Any] = {'auto_check': True}
+    try:
+        raw = json.loads(update_config_path().read_text(encoding='utf-8'))
+        if isinstance(raw, dict) and isinstance(raw.get('auto_check'), bool):
+            config['auto_check'] = raw['auto_check']
+    except (OSError, json.JSONDecodeError):
+        pass
+    env = os.environ.get('LOCAL_IG_AUTO_UPDATE', '').strip()
+    if env in ('0', '1'):
+        config['auto_check'] = env == '1'
+    return config
+
+
+def set_auto_update(enabled: bool) -> dict[str, Any]:
+    """保存自动检查开关；关后启动不再自动检查（手动检查不受影响）。"""
+    path = update_config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'auto_check': bool(enabled)}, ensure_ascii=False),
+                        encoding='utf-8')
+    except OSError as exc:
+        return {'ok': False, 'error': f'保存更新设置失败: {exc}', 'update': update_status_payload()}
+    return {'ok': True, 'update': update_status_payload()}
+
+
+def update_target_dir() -> Path:
+    """热更新文件落点：exe 同级目录（外部文件优先层）；开发模式即仓库根。"""
+    env = os.environ.get('LOCAL_IG_UPDATE_TARGET_DIR', '').strip()
+    if env:
+        return Path(env).expanduser()
+    launch = resolve_launch_dir()
+    if (launch / 'VERSION').exists() or (launch / 'local-ig.html').exists():
+        return launch
+    return ROOT
+
+
+def has_running_tasks() -> bool:
+    """是否有下载/转换等后台任务在跑（应用更新前必须等它们结束）。"""
+    for task in list(IG_TASKS.values()):
+        proc = task.get('proc')
+        if proc is not None and proc.poll() is None:
+            return True
+    return False
+
+
+def _set_update_state(**fields: Any) -> None:
+    with _UPDATE_LOCK:
+        _UPDATE_STATE.update(fields)
+
+
+def update_status_payload() -> dict[str, Any]:
+    with _UPDATE_LOCK:
+        state = dict(_UPDATE_STATE)
+    state['current_version'] = read_version()
+    state['auto_check'] = load_update_config()['auto_check']
+    state['tasks_running'] = has_running_tasks()
+    state['update_available'] = state['status'] in ('available', 'deferred')
+    return state
+
+
+def _save_pending_manifest(manifest: dict[str, Any]) -> None:
+    try:
+        path = update_pending_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+    except OSError:
+        pass
+
+
+def _load_pending_manifest() -> dict[str, Any] | None:
+    try:
+        raw = json.loads(update_pending_path().read_text(encoding='utf-8'))
+        return _updater.validate_manifest(raw) if _updater else None
+    except Exception:
+        return None
+
+
+def _clear_pending_manifest() -> None:
+    try:
+        update_pending_path().unlink()
+    except OSError:
+        pass
+
+
+def check_for_update(manual: bool = False) -> dict[str, Any]:
+    """检查更新。自动检查（manual=False）失败/离线静默，只记状态不打扰；
+    且自动检查开关关闭时直接跳过、绝不发请求。"""
+    if _updater is None:
+        result = {'ok': False, 'error': '更新模块不可用', 'update': update_status_payload()}
+        return result
+    if not manual and not load_update_config()['auto_check']:
+        return {'ok': True, 'skipped': True, 'update': update_status_payload()}
+    _set_update_state(status='checking', error=None, last_check_manual=manual)
+    try:
+        if UPDATE_FETCHER is not None:
+            manifest = _updater.validate_manifest(UPDATE_FETCHER(UPDATE_MANIFEST_URL))
+        else:
+            manifest = _updater.fetch_manifest(UPDATE_MANIFEST_URL)
+        info = _updater.check_update(read_version(), manifest)
+    except Exception as exc:
+        _set_update_state(
+            status='error', error=str(exc),
+            last_checked_at=time.strftime('%Y-%m-%d %H:%M:%S'),
+            last_check_manual=manual,
+        )
+        if manual:
+            return {'ok': False, 'error': str(exc), 'update': update_status_payload()}
+        return {'ok': True, 'silent_error': str(exc), 'update': update_status_payload()}
+    global _UPDATE_MANIFEST
+    with _UPDATE_LOCK:
+        _UPDATE_MANIFEST = manifest
+    _set_update_state(
+        status='available' if info['needs_update'] else 'up_to_date',
+        latest_version=info['latest_version'],
+        notes=info['notes'],
+        released_at=info['released_at'],
+        needs_exe_update=info['needs_exe_update'],
+        can_hot_update=info['can_hot_update'],
+        exe=manifest.get('exe'),
+        error=None,
+        last_checked_at=time.strftime('%Y-%m-%d %H:%M:%S'),
+        last_check_manual=manual,
+    )
+    return {'ok': True, 'update': update_status_payload()}
+
+
+def _apply_update_worker(manifest: dict[str, Any]) -> None:
+    def _progress(phase: str, done: int, total: int, name: str) -> None:
+        _set_update_state(progress={'phase': phase, 'done': done, 'total': total, 'file': name})
+
+    _set_update_state(status='applying', error=None,
+                      progress={'phase': 'downloading', 'done': 0,
+                                'total': len(manifest.get('hot_files') or []), 'file': None})
+    try:
+        result = _updater.apply_hot_update(
+            manifest, update_target_dir(),
+            downloader=UPDATE_DOWNLOADER, current_version=read_version(),
+            progress_callback=_progress,
+        )
+    except Exception as exc:
+        _set_update_state(status='error', error=str(exc), progress=None, pending_apply=False)
+        return
+    _clear_pending_manifest()
+    # 同步到「本地IG」子目录，让从子目录启动的实例也用新脚本。
+    try:
+        bootstrap = resolve_launch_dir() / LOCAL_IG_BOOTSTRAP_DIR
+        if bootstrap.is_dir():
+            sync_runtime_files_to_dir(bootstrap)
+    except Exception:
+        pass
+    _set_update_state(
+        status='applied', progress=None, pending_apply=False,
+        latest_version=result['version'], backup_dir=result.get('backup_dir'),
+        can_hot_update=False, error=None,
+    )
+
+
+def _start_apply_thread(manifest: dict[str, Any]) -> None:
+    global _UPDATE_THREAD
+    _UPDATE_THREAD = threading.Thread(
+        target=_apply_update_worker, args=(manifest,), daemon=True, name='local-ig-update')
+    _UPDATE_THREAD.start()
+
+
+def _deferred_watcher(interval: float = 2.0) -> None:
+    """任务中延迟应用：等任务全部结束后再应用（下次启动也会处理）。"""
+    while True:
+        time.sleep(interval)
+        with _UPDATE_LOCK:
+            pending = _UPDATE_STATE.get('pending_apply')
+            manifest = _UPDATE_MANIFEST
+        if not pending or manifest is None:
+            return
+        if not has_running_tasks():
+            _set_update_state(pending_apply=False)
+            _start_apply_thread(manifest)
+            return
+
+
+def apply_update() -> dict[str, Any]:
+    """应用热更新：有任务在跑只登记待应用并提示，绝不中途替换脚本。"""
+    if _updater is None:
+        return {'ok': False, 'error': '更新模块不可用', 'update': update_status_payload()}
+    with _UPDATE_LOCK:
+        manifest = _UPDATE_MANIFEST
+        status = _UPDATE_STATE.get('status')
+    if status == 'applying':
+        return {'ok': True, 'already_applying': True, 'update': update_status_payload()}
+    if manifest is None:
+        checked = check_for_update(manual=True)
+        if not checked.get('ok'):
+            return checked
+        with _UPDATE_LOCK:
+            manifest = _UPDATE_MANIFEST
+    info = _updater.check_update(read_version(), manifest)
+    if not info['needs_update']:
+        _set_update_state(status='up_to_date')
+        return {'ok': True, 'up_to_date': True, 'update': update_status_payload()}
+    if info['needs_exe_update']:
+        _set_update_state(status='available', needs_exe_update=True, can_hot_update=False)
+        return {
+            'ok': False,
+            'error': '此版本需要更新程序本体（EXE），请下载新版安装包后覆盖安装。',
+            'needs_exe_update': True,
+            'exe': manifest.get('exe'),
+            'update': update_status_payload(),
+        }
+    if has_running_tasks():
+        _save_pending_manifest(manifest)
+        _set_update_state(status='deferred', pending_apply=True)
+        threading.Thread(target=_deferred_watcher, daemon=True,
+                         name='local-ig-update-watcher').start()
+        return {'ok': True, 'deferred': True,
+                'message': '有下载/转换任务在运行，任务结束后自动应用更新。',
+                'update': update_status_payload()}
+    _start_apply_thread(manifest)
+    return {'ok': True, 'applying': True, 'update': update_status_payload()}
+
+
+def rollback_update() -> dict[str, Any]:
+    """回滚到上一版（update-record.json 记录的备份目录）。"""
+    if _updater is None:
+        return {'ok': False, 'error': '更新模块不可用', 'update': update_status_payload()}
+    if has_running_tasks():
+        return {'ok': False, 'deferred': True,
+                'error': '有下载/转换任务在运行，请等任务结束后再回滚。',
+                'update': update_status_payload()}
+    target = update_target_dir()
+    try:
+        record = json.loads((target / 'update-record.json').read_text(encoding='utf-8'))
+        backup_dir = record['backup_dir']
+    except Exception:
+        return {'ok': False, 'error': '没有可回滚的更新记录。', 'update': update_status_payload()}
+    try:
+        result = _updater.rollback(target, backup_dir)
+    except Exception as exc:
+        _set_update_state(status='error', error=str(exc))
+        return {'ok': False, 'error': str(exc), 'update': update_status_payload()}
+    _clear_pending_manifest()
+    _set_update_state(status='rolled_back', pending_apply=False, error=None,
+                      latest_version=None, can_hot_update=False)
+    return {'ok': True, 'rolled_back': True, 'result': result,
+            'update': update_status_payload()}
+
+
+def start_auto_update_check() -> None:
+    """启动时：先处理上次延迟待应用的更新；否则按开关后台检查（静默）。"""
+    if _updater is None:
+        return
+
+    def _run() -> None:
+        pending = _load_pending_manifest()
+        if pending is not None:
+            try:
+                info = _updater.check_update(read_version(), pending)
+            except Exception:
+                info = None
+            if info and info['can_hot_update']:
+                global _UPDATE_MANIFEST
+                with _UPDATE_LOCK:
+                    _UPDATE_MANIFEST = pending
+                if has_running_tasks():
+                    _set_update_state(status='deferred', pending_apply=True,
+                                      latest_version=info['latest_version'],
+                                      notes=info['notes'], can_hot_update=True)
+                    threading.Thread(target=_deferred_watcher, daemon=True,
+                                     name='local-ig-update-watcher').start()
+                else:
+                    _start_apply_thread(pending)
+                return
+            _clear_pending_manifest()
+        if load_update_config()['auto_check']:
+            check_for_update(manual=False)
+
+    threading.Thread(target=_run, daemon=True, name='local-ig-update-check').start()
+
+
+
+# ---------------- 远程模式安全（默认本机行为不变） ----------------
+
+def is_tailscale_ip(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value) in TAILSCALE_NET
+    except ValueError:
+        return False
+
+
+def detect_tailscale_ip() -> str | None:
+    """探测本机 Tailscale IP（100.64.0.0/10）；探测不到返回 None，绝不回退 0.0.0.0。"""
+    exe = shutil.which('tailscale')
+    if exe:
+        try:
+            out = subprocess.run([exe, 'ip', '-4'], capture_output=True, text=True, timeout=5)
+            for line in out.stdout.splitlines():
+                cand = line.strip()
+                if is_tailscale_ip(cand):
+                    return cand
+        except Exception:
+            pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            cand = info[4][0]
+            if is_tailscale_ip(cand):
+                return cand
+    except OSError:
+        pass
+    return None
+
+
+def resolve_host() -> str:
+    """决定绑定地址。远程模式只绑 Tailscale IP；显式 LOCAL_IG_HOST 也必须是 Tailscale IP。"""
+    global HOST
+    if not REMOTE_MODE:
+        return HOST
+    explicit = os.environ.get('LOCAL_IG_HOST', '').strip()
+    if explicit:
+        if not is_tailscale_ip(explicit):
+            raise SystemExit(f'[错误] 远程模式只允许绑定 Tailscale IP（100.64.0.0/10），拒绝: {explicit}')
+        HOST = explicit
+        return HOST
+    detected = detect_tailscale_ip()
+    if not detected:
+        raise SystemExit('[错误] 远程模式未探测到 Tailscale IP，请先启动 Tailscale，或用 LOCAL_IG_HOST 指定本机 Tailscale IP。')
+    HOST = detected
+    return HOST
+
+
+def load_or_create_remote_token() -> str:
+    """远程令牌：环境变量优先；否则存 ~/.local-ig/remote_token（不在静态服务根目录内）。"""
+    env_token = os.environ.get('LOCAL_IG_REMOTE_TOKEN', '').strip()
+    if env_token:
+        return env_token
+    token_file = Path.home() / '.local-ig' / 'remote_token'
+    try:
+        if token_file.exists():
+            existing = token_file.read_text(encoding='utf-8').strip()
+            if existing:
+                return existing
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(32)
+    try:
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text(token, encoding='utf-8')
+        try:
+            token_file.chmod(0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return token
+
+
+_SENSITIVE_NAMES = {'xhs_cookie.txt', 'remote_token', '.env', '.local-ig-index.json'}
+_SENSITIVE_SUFFIXES = ('.log', '.cookie', '.session')
+
+
+def is_sensitive_static_path(url_path: str) -> bool:
+    """静态服务禁读：cookie/session/日志/.git/配置等。"""
+    decoded = urllib.parse.unquote(url_path).split('?', 1)[0].replace('\\', '/')
+    parts = [p for p in decoded.split('/') if p not in ('', '.')]
+    if any(p == '..' for p in parts):
+        return True
+    if '.git' in parts or '.local-ig' in parts:
+        return True
+    if not parts:
+        return False
+    name = parts[-1].lower()
+    if name in _SENSITIVE_NAMES:
+        return True
+    if name.endswith(_SENSITIVE_SUFFIXES):
+        return True
+    if 'cookie' in name or 'sessionid' in name:
+        return True
+    return False
+
+
+def allowed_roots() -> list[Path]:
+    roots = [resolve_launch_dir(), ROOT, resolve_launch_dir() / LOCAL_IG_BOOTSTRAP_DIR]
+    extra = os.environ.get('LOCAL_IG_ALLOWED_ROOTS', '').strip()
+    if extra:
+        roots.extend(Path(p).expanduser() for p in extra.split(os.pathsep) if p.strip())
+    resolved: list[Path] = []
+    for r in roots:
+        try:
+            resolved.append(r.resolve())
+        except OSError:
+            pass
+    return resolved
+
+
+def path_within_allowed_roots(value: str) -> bool:
+    """远程模式路径校验：目标必须落在允许根目录内（resolve 后前缀校验，防穿越）。"""
+    if not REMOTE_MODE:
+        return True
+    try:
+        target = Path(value).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return False
+    return any(target == root or root in target.parents for root in allowed_roots())
+
+
+def _auth_rate_limited(ip: str) -> bool:
+    now = time.time()
+    hits = [t for t in _AUTH_FAILURES.get(ip, []) if now - t < 60]
+    _AUTH_FAILURES[ip] = hits
+    return len(hits) >= 10
+
+
 class QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
-        pass
+        if REMOTE_MODE:
+            print(f"[远程访问] {time.strftime('%Y-%m-%d %H:%M:%S')} {self.client_address[0]} {format % args}")
+
+    def list_directory(self, path):  # 关闭目录列表
+        self.send_error(403, 'Directory listing disabled')
+        return None
+
+    def _request_token(self) -> str:
+        header = self.headers.get('X-Local-IG-Token', '').strip()
+        if header:
+            return header
+        cookie = self.headers.get('Cookie', '')
+        for part in cookie.split(';'):
+            part = part.strip()
+            if part.startswith('local_ig_token='):
+                return urllib.parse.unquote(part.split('=', 1)[1])
+        query = urllib.parse.urlparse(self.path).query
+        params = urllib.parse.parse_qs(query)
+        if params.get('token'):
+            return params['token'][0]
+        return ''
+
+    def _authorized(self) -> bool:
+        if not REMOTE_MODE:
+            return True
+        if not REMOTE_TOKEN:
+            return False
+        return hmac.compare_digest(self._request_token(), REMOTE_TOKEN)
+
+    def _reject_unauthorized(self) -> None:
+        ip = self.client_address[0]
+        if _auth_rate_limited(ip):
+            self._send_json({'ok': False, 'error': 'rate_limited'}, status=429)
+            return
+        _AUTH_FAILURES.setdefault(ip, []).append(time.time())
+        self._send_json({'ok': False, 'error': 'unauthorized'}, status=401)
+
+    def _send_login_page(self) -> None:
+        html = (
+            '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>本地相册 · 远程访问</title></head><body style="font-family:sans-serif;max-width:360px;margin:12vh auto;padding:0 16px">'
+            '<h2>本地相册远程访问</h2><p>请输入远程访问令牌（启动窗口或 ~/.local-ig/remote_token）。</p>'
+            '<form method="POST" action="/__login__">'
+            '<input name="token" type="password" style="width:100%;padding:10px" autocomplete="current-password">'
+            '<button style="width:100%;padding:10px;margin-top:10px">进入</button></form></body></html>'
+        ).encode('utf-8')
+        self.send_response(401)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(html)))
+        self.end_headers()
+        self.wfile.write(html)
+
+    def do_GET(self) -> None:
+        if is_sensitive_static_path(self.path):
+            self.send_error(403, 'Forbidden')
+            return
+        if not self._authorized():
+            self._send_login_page()
+            return
+        super().do_GET()
+
+    def do_HEAD(self) -> None:
+        if is_sensitive_static_path(self.path) or not self._authorized():
+            self.send_error(403, 'Forbidden')
+            return
+        super().do_HEAD()
 
     def end_headers(self) -> None:
         # Avoid stale frontend JS/HTML from browser cache during frequent local updates.
@@ -158,8 +711,24 @@ class QuietHandler(SimpleHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_POST(self) -> None:
-        if self.path not in ('/__open_folder__', '/__run_ig_download__', '/__ig_download_status__', '/__run_add_task__', '/__get_server_info__', '/__video_screenshot__', '/__video_clip__'):
+        if self.path == '/__login__':
+            length = int(self.headers.get('Content-Length', '0'))
+            raw = self.rfile.read(length).decode('utf-8', errors='ignore') if length else ''
+            token = urllib.parse.parse_qs(raw).get('token', [''])[0]
+            if REMOTE_MODE and REMOTE_TOKEN and hmac.compare_digest(token, REMOTE_TOKEN):
+                self.send_response(302)
+                self.send_header('Location', '/local-ig.html')
+                self.send_header('Set-Cookie', f'local_ig_token={urllib.parse.quote(token)}; HttpOnly; SameSite=Strict; Path=/')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+            else:
+                self._reject_unauthorized()
+            return
+        if self.path not in ('/__open_folder__', '/__run_ig_download__', '/__ig_download_status__', '/__run_add_task__', '/__get_server_info__', '/__video_screenshot__', '/__video_clip__', '/__update_status__', '/__check_update__', '/__apply_update__', '/__rollback_update__', '/__set_auto_update__'):
             self._send_json({'ok': False, 'error': 'not_found'}, status=404)
+            return
+        if not self._authorized():
+            self._reject_unauthorized()
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
@@ -169,7 +738,17 @@ class QuietHandler(SimpleHTTPRequestHandler):
                 path = str(data.get('path') or '').strip()
                 result = open_folder_in_explorer(path)
             elif self.path == '/__get_server_info__':
-                result = {'ok': True, 'root': str(resolve_launch_dir()), 'bootstrap_dir': LOCAL_IG_BOOTSTRAP_DIR, 'version': '1.0.0'}
+                result = {'ok': True, 'root': str(resolve_launch_dir()), 'bootstrap_dir': LOCAL_IG_BOOTSTRAP_DIR, 'version': read_version(), 'remote': REMOTE_MODE, 'update': update_status_payload()}
+            elif self.path == '/__update_status__':
+                result = {'ok': True, 'update': update_status_payload()}
+            elif self.path == '/__check_update__':
+                result = check_for_update(manual=True)
+            elif self.path == '/__apply_update__':
+                result = apply_update()
+            elif self.path == '/__rollback_update__':
+                result = rollback_update()
+            elif self.path == '/__set_auto_update__':
+                result = set_auto_update(bool(data.get('enabled')))
             elif self.path == '/__ig_download_status__':
                 pid = int(data.get('pid') or 0)
                 result = get_ig_download_status(pid)
@@ -202,6 +781,8 @@ def run_video_screenshot(payload: dict[str, Any]) -> dict[str, Any]:
 
     if not video_path.exists() or not video_path.is_file():
         return {'ok': False, 'error': f'未找到视频文件: {video_path_str}'}
+    if not path_within_allowed_roots(video_path_str):
+        return {'ok': False, 'error': 'path_outside_allowed_roots'}
 
     # 1. 查找 ffmpeg 可执行文件
     ffmpeg_cmd = None
@@ -302,6 +883,8 @@ def run_video_clip(payload: dict[str, Any]) -> dict[str, Any]:
 
     if not video_path.exists() or not video_path.is_file():
         return {'ok': False, 'error': f'未找到视频文件: {video_path_str}'}
+    if not path_within_allowed_roots(video_path_str):
+        return {'ok': False, 'error': 'path_outside_allowed_roots'}
 
     # 1. 查找 ffmpeg 可执行文件
     ffmpeg_cmd = None
@@ -486,6 +1069,8 @@ def open_folder_in_explorer(path: str) -> dict[str, Any]:
     """
     if not path:
         return {'ok': False, 'error': 'empty_path'}
+    if not path_within_allowed_roots(path):
+        return {'ok': False, 'error': 'path_outside_allowed_roots', 'path': path}
     try:
         target = Path(path)
     except Exception:
@@ -493,8 +1078,16 @@ def open_folder_in_explorer(path: str) -> dict[str, Any]:
     if not target.exists():
         return {'ok': False, 'error': 'not_found', 'path': path}
     try:
-        # 调用 explorer.exe 打开选定的文件夹
-        subprocess.Popen(['explorer.exe', str(target)])
+        if sys.platform == 'win32':
+            # 调用 explorer.exe 打开选定的文件夹
+            subprocess.Popen(['explorer.exe', str(target)])
+        elif sys.platform == 'darwin':
+            subprocess.Popen(['open', str(target)])
+        else:
+            opener = shutil.which('xdg-open')
+            if not opener:
+                return {'ok': False, 'error': 'no_file_manager_opener', 'path': str(target)}
+            subprocess.Popen([opener, str(target)])
         return {'ok': True, 'path': str(target)}
     except Exception as exc:
         return {'ok': False, 'error': str(exc), 'path': str(target)}
@@ -664,6 +1257,12 @@ def _start_background_process_task(script_name: str, args: list[str], log_path: 
 def run_add_task(payload: dict[str, Any]) -> dict[str, Any]:
     platform = str(payload.get('platform') or '').strip().lower()
     launch_dir = resolve_launch_dir()
+    for _key in ('output', 'path'):
+        _val = str(payload.get(_key) or '').strip()
+        if _val:
+            _abs = _val if Path(_val).is_absolute() else str((launch_dir / _val).resolve())
+            if not path_within_allowed_roots(_abs):
+                return {'ok': False, 'error': 'path_outside_allowed_roots'}
 
     try:
         if platform == 'xhs':
@@ -753,6 +1352,9 @@ def run_ig_download(payload: dict[str, Any]) -> dict[str, Any]:
         return {'ok': False, 'error': 'missing_username'}
     if not output:
         return {'ok': False, 'error': 'missing_output'}
+    _abs_output = output if Path(output).is_absolute() else str((resolve_launch_dir() / output).resolve())
+    if not path_within_allowed_roots(_abs_output):
+        return {'ok': False, 'error': 'path_outside_allowed_roots'}
 
     out_path = Path(output)
     if not out_path.is_absolute():
@@ -882,8 +1484,22 @@ def get_python_executable() -> str:
     return "python"
 
 
+def _confirm_side_effect(prompt: str) -> bool:
+    """首跑副作用（装依赖/下载内核）先确认；LOCAL_IG_AUTO_INSTALL=1 可跳过确认。"""
+    if os.environ.get('LOCAL_IG_AUTO_INSTALL', '').strip() == '1':
+        return True
+    if not sys.stdin.isatty():
+        print(f'[提示] {prompt}（非交互环境已跳过；设置 LOCAL_IG_AUTO_INSTALL=1 可自动执行）')
+        return False
+    try:
+        answer = input(f'{prompt} 是否继续？[y/N] ').strip().lower()
+    except EOFError:
+        return False
+    return answer in ('y', 'yes')
+
+
 def check_and_install_dependencies():
-    """检测并自动安装必要的第三方Python依赖包"""
+    """检测缺失依赖；经用户确认后才安装（不再无条件自动 pip install）。"""
     required = {
         "requests": "requests",
         "instaloader": "instaloader",
@@ -898,8 +1514,11 @@ def check_and_install_dependencies():
         except ImportError:
             missing.append(pip_name)
     if missing:
-        print("====== 正在检查并自动安装缺失的依赖包 ======")
         print(f"检测到未安装的包: {', '.join(missing)}")
+        if not _confirm_side_effect(f"需要安装缺失依赖包: {', '.join(missing)}。"):
+            print(f"[提示] 已跳过安装。相关下载功能不可用；可手动运行: pip install {' '.join(missing)}")
+            return
+        print("====== 正在安装缺失的依赖包 ======")
         print("这通常只需要在第一次运行或升级版本后执行一次，请耐心等待...")
         try:
             py_exe = get_python_executable()
@@ -917,6 +1536,9 @@ def check_and_install_dependencies():
         import playwright
         flag_file = Path.home() / '.local-ig' / '.playwright_installed'
         if 'playwright' in missing or not flag_file.exists():
+            if not _confirm_side_effect("需要下载 Playwright Chromium 浏览器内核（用于小红书下载，约一两分钟）。"):
+                print("[提示] 已跳过 Chromium 下载，小红书下载功能暂不可用。")
+                return
             print("====== 正在初始化 Playwright 浏览器内核 (用于小红书下载) ======")
             print("正在下载 Chromium 内核，这可能需要一两分钟，请耐心等待...")
             flag_file.parent.mkdir(parents=True, exist_ok=True)
@@ -968,6 +1590,9 @@ def cleanup_illegal_empty_folders(launch_dir: Path):
                             break
                     
                     if not has_real_data:
+                        if os.environ.get('LOCAL_IG_CLEANUP_EMPTY', '').strip() != '1':
+                            print(f"[提示] 发现残留非法空文件夹（未删除，设置 LOCAL_IG_CLEANUP_EMPTY=1 后启动可清理）: {role_dir.name}/{child.name}")
+                            continue
                         try:
                             shutil.rmtree(child)
                             print(f"[自动清理] 成功清除了残留非法空文件夹外壳: {role_dir.name}/{child.name}")
@@ -978,13 +1603,23 @@ def cleanup_illegal_empty_folders(launch_dir: Path):
 
 
 def main() -> int:
+    global REMOTE_TOKEN
     multiprocessing.freeze_support()
-    # 0. 自动安装依赖
+    # 0. 远程模式：先定绑定地址（只绑 Tailscale IP）与令牌，失败直接退出
+    if REMOTE_MODE:
+        resolve_host()
+        REMOTE_TOKEN = load_or_create_remote_token()
+        print(f'[远程模式] 将绑定 {HOST}，访问令牌: {REMOTE_TOKEN}')
+        print('[远程模式] 手机/其他设备打开页面后输入令牌进入；令牌保存在 ~/.local-ig/remote_token')
+    # 0.5 检查依赖（安装前先确认）
     check_and_install_dependencies()
     # 1. 查找当前服务的物理启动目录
     launch_dir = resolve_launch_dir()
     exe_name = Path(sys.executable).name if getattr(sys, 'frozen', False) else ''
-    is_installer_mode = exe_name in ('安装本地IG.exe', 'IG.exe')
+    # 安装模式只由显式参数触发。'安装本地IG.exe' 双击 = 生成目录并启动服务，
+    # 不再像旧版那样只生成目录就退出（启动链断裂的根源）。
+    is_installer_mode = '--install-only' in sys.argv or os.environ.get('LOCAL_IG_INSTALL_ONLY', '').strip() == '1'
+    _ = exe_name  # 保留 exe 名识别（'安装本地IG.exe' / 'IG.exe' 均可正常启动）
     
     # 2. 如果是从 "本地IG" 子目录直接启动的，则执行子脚本同步，防止子程序过时
     if launch_dir.name == LOCAL_IG_BOOTSTRAP_DIR:
@@ -1044,6 +1679,9 @@ def main() -> int:
     print(f'地址: {url}')
     print('按 Ctrl+C 可停止服务')
     write_status('ready', port=port, url=url)
+
+    # 6.5 自动更新：处理上次延迟待应用的更新 / 按开关后台检查（失败静默）
+    start_auto_update_check()
 
     # 7. 自动打开浏览器页面引导用户访问前端 UI
     if not NO_BROWSER:

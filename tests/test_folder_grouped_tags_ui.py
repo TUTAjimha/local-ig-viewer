@@ -10,7 +10,7 @@ class FolderGroupedTagsUiTest(unittest.TestCase):
 
     def test_folder_default_categories_support_parent_child_groups_from_hyphenated_names(self):
         required_patterns = [
-            r'const\s+preferredFolderCategoryOrder\s*=\s*\[\s*["\']人["\']\s*,\s*["\']工作["\']\s*,\s*["\']吃喝["\']\s*,\s*["\']行["\']\s*,\s*["\']住["\']\s*,\s*["\']玩乐["\']\s*\]',
+            r'const\s+preferredFolderCategoryOrder\s*=\s*\[\s*["\']人["\']\s*,\s*["\']工作["\']\s*,\s*["\']吃喝["\']\s*,\s*["\']行["\']\s*,\s*["\']住["\']\s*,\s*["\']玩乐["\']\s*,\s*["\']未分类["\']\s*\]',
             r'function\s+parseFolderCategoryName\s*\(',
             r'const\s+dash\s*=\s*raw\.indexOf\(["\']-["\']\)',
             r'children\.push\(\{\s*l2:\{zh:info\.(child|raw),en:info\.(child|raw),th:info\.(child|raw),ja:info\.(child|raw),ko:info\.(child|raw)\}',
